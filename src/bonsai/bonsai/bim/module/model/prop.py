@@ -148,6 +148,17 @@ def update_search_name(self: "BIMModelProperties", context: bpy.types.Context) -
     bpy.ops.bim.load_type_thumbnails()
 
 
+def get_cad_sketch_profile_names(
+    self: "BIMModelProperties", context: bpy.types.Context
+) -> list[tuple[str, str, str]]:
+    if not hasattr(context.scene, "sketcher"):
+        return [("", "CAD Sketcher not loaded", "")]
+    sketches = [e for e in context.scene.sketcher.entities.all if type(e).__name__ == "SlvsSketch"]
+    if not sketches:
+        return [("", "No sketches", "")]
+    return [(sketch.name, sketch.name, "") for sketch in sorted(sketches, key=lambda s: s.name.lower())]
+
+
 def update_x_angle(self: "BIMModelProperties", context: bpy.types.Context) -> None:
     angle_deg = math.degrees(self.x_angle)
     if tool.Cad.is_x(angle_deg, -90, 0.5) or tool.Cad.is_x(angle_deg, 90, 0.5):
@@ -282,6 +293,11 @@ class BIMModelProperties(PropertyGroup):
         max=math.radians(180),
         update=update_x_angle,
     )
+    cad_sketch_profile_name: bpy.props.EnumProperty(
+        items=get_cad_sketch_profile_names,
+        name="CAD Sketch Profile",
+        description="CAD Sketcher sketch to use as the slab extrusion footprint profile",
+    )
     type_name: bpy.props.StringProperty(name="Name", default="TYPEX")
     boundary_class: bpy.props.EnumProperty(items=get_boundary_class, name="Boundary Class")
     direction_sense: bpy.props.EnumProperty(
@@ -351,6 +367,7 @@ class BIMModelProperties(PropertyGroup):
         rl3: float
         type_page: int
         x_angle: float
+        cad_sketch_profile_name: str
         type_name: str
         boundary_class: str
         direction_sense: Literal["POSITIVE", "NEGATIVE"]
