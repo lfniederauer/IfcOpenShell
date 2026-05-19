@@ -603,6 +603,14 @@ class CreateObjectUI:
             row.prop(
                 data=cls.props, property="x_angle", text="Slope" if ui_context != "TOOL_HEADER" else "A", icon="FILE_3D"
             )
+            if ifc_class == "IfcSlabType" and hasattr(context.scene, "sketcher"):
+                row = cls.layout.row(align=True) if ui_context != "TOOL_HEADER" else row
+                row.prop(
+                    data=cls.props,
+                    property="cad_sketch_profile_name",
+                    text="Sketch" if ui_context != "TOOL_HEADER" else "S",
+                )
+                row.operator("bim.add_slab_from_sketch", text="", icon="IMPORT")
 
         elif ifc_class in ("IfcColumnType", "IfcPileType"):
             row.prop(data=cls.props, property="cardinal_point", text="Axis")

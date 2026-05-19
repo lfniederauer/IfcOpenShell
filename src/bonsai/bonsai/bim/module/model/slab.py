@@ -34,6 +34,7 @@ from mathutils import Matrix, Vector
 
 import bonsai.core.geometry
 import bonsai.core.root
+import bonsai.core.spatial
 import bonsai.tool as tool
 from bonsai.bim.ifc import IfcStore
 from bonsai.bim.module.model.decorator import (
@@ -48,7 +49,7 @@ class DumbSlabGenerator:
     def __init__(self, relating_type: ifcopenshell.entity_instance):
         self.relating_type = relating_type
 
-    def generate(self, insertion_type="CURSOR"):
+    def setup_generation_data(self):
         self.file = tool.Ifc.get()
         self.unit_scale = ifcopenshell.util.unit.calculate_unit_scale(tool.Ifc.get())
         thicknesses = []
@@ -59,7 +60,7 @@ class DumbSlabGenerator:
                     thicknesses = [l.LayerThickness for l in material.MaterialLayers]
                     break
         if not sum(thicknesses):
-            return
+            return False
 
         self.body_context = ifcopenshell.util.representation.get_context(tool.Ifc.get(), "Model", "Body", "MODEL_VIEW")
         self.footprint_context = ifcopenshell.util.representation.get_context(
@@ -81,6 +82,11 @@ class DumbSlabGenerator:
         self.rotation = 0
         self.location = Vector((0, 0, 0))
         self.x_angle = 0 if tool.Cad.is_x(props.x_angle, 0, tolerance=0.001) else props.x_angle
+        return True
+
+    def generate(self, insertion_type="CURSOR"):
+        if not self.setup_generation_data():
+            return
 
         if insertion_type == "POLYLINE":
             return self.derive_from_polyline()
@@ -125,6 +131,14 @@ class DumbSlabGenerator:
         if self.polyline[0] != self.polyline[-1]:
             self.polyline.append(self.polyline[0])
 
+        return self.create_slab()
+
+    def derive_from_sketch(self, sketch):
+        if not self.setup_generation_data():
+            return
+        self.location = get_sketch_world_location(sketch)
+        if self.container_obj:
+            self.location.z = self.container_obj.location.z
         return self.create_slab()
 
     def create_slab(self):
@@ -354,6 +368,185 @@ class DumbSlabPlaner:
         )
 
 
+CAD_SKETCHER_MODULE_NAMES = (
+    "bl_ext.user_default.CAD_Sketcher",
+    "CAD_Sketcher-main",
+    "CAD_Sketcher",
+)
+
+
+def import_cad_sketcher():
+    last_error = None
+    for module_name in CAD_SKETCHER_MODULE_NAMES:
+        try:
+            return __import__(module_name, fromlist=["converters", "convertors"])
+        except ImportError as error:
+            last_error = error
+    raise ImportError("CAD Sketcher add-on is not enabled") from last_error
+
+
+def get_bezier_converter_class():
+    cad_sketcher = import_cad_sketcher()
+    for submodule_name in ("converters", "convertors"):
+        submodule = getattr(cad_sketcher, submodule_name, None)
+        if submodule is not None and hasattr(submodule, "BezierConverter"):
+            return submodule.BezierConverter
+    raise ImportError("CAD Sketcher BezierConverter not found")
+
+
+def get_slvs_sketches(context):
+    if not hasattr(context.scene, "sketcher"):
+        return []
+    return [entity for entity in context.scene.sketcher.entities.all if type(entity).__name__ == "SlvsSketch"]
+
+
+def get_slvs_sketch_by_name(context, name):
+    if not name:
+        return None
+    for sketch in get_slvs_sketches(context):
+        if sketch.name == name:
+            return sketch
+    return None
+
+
+def get_cad_sketcher_state(context, sketch):
+    sketcher = context.scene.get("sketcher")
+    if sketcher and hasattr(sketcher, "to_dict"):
+        return sketcher.to_dict()
+    return {"SketchName": sketch.name}
+
+
+def restore_cad_sketcher_state(context, data):
+    sketcher = context.scene.get("sketcher")
+    if sketcher and hasattr(sketcher, "update"):
+        sketcher.update(data)
+        return
+    if sketch_name := data.get("SketchName"):
+        tool.Model.get_model_props().cad_sketch_profile_name = sketch_name
+
+
+def get_sketch_point_world_location(sketch, point):
+    if hasattr(point, "location"):
+        return Vector(point.location)
+    co = Vector(point.co).to_3d()
+    if getattr(sketch, "wp", None) and getattr(sketch.wp, "matrix_basis", None):
+        return sketch.wp.matrix_basis @ co
+    return co
+
+
+def get_converter_path_points(sketch, path):
+    segments, directions = path
+    if not segments:
+        return []
+
+    points = [segments[0].connection_points(direction=directions[0])[0]]
+    for segment, direction in zip(segments, directions):
+        points.append(segment.connection_points(direction=direction)[1])
+    return points
+
+
+def get_sketch_world_location(sketch):
+    p1 = sketch.wp.p1
+    for attr in ("location", "co"):
+        if hasattr(p1, attr):
+            value = getattr(p1, attr)
+            if value and len(value) >= 3:
+                return Vector(value[:3])
+    return Vector((getattr(p1, "x", 0.0), getattr(p1, "y", 0.0), getattr(p1, "z", 0.0)))
+
+
+def update_slab_footprint_from_profile(element, profile):
+    if element.is_a() not in ("IfcSlab", "IfcRamp"):
+        return
+    footprint_context = ifcopenshell.util.representation.get_context(
+        tool.Ifc.get(), "Plan", "FootPrint", "SKETCH_VIEW"
+    )
+    if not footprint_context:
+        return
+    curves = [profile.OuterCurve]
+    if profile.is_a("IfcArbitraryProfileDefWithVoids"):
+        curves.extend(profile.InnerCurves)
+    new_footprint = ifcopenshell.api.geometry.add_footprint_representation(
+        tool.Ifc.get(), context=footprint_context, curves=curves
+    )
+    old_footprint = ifcopenshell.util.representation.get_representation(element, "Plan", "FootPrint", "SKETCH_VIEW")
+    if old_footprint:
+        for inverse in tool.Ifc.get().get_inverse(old_footprint):
+            ifcopenshell.util.element.replace_attribute(inverse, old_footprint, new_footprint)
+        bonsai.core.geometry.remove_representation(tool.Ifc, tool.Geometry, obj=tool.Ifc.get_object(element), representation=old_footprint)
+    else:
+        ifcopenshell.api.geometry.assign_representation(tool.Ifc.get(), product=element, representation=new_footprint)
+
+
+def apply_sketch_extrusion_profile(context, obj, sketch, preserve_sketch=False):
+    unit_scale = ifcopenshell.util.unit.calculate_unit_scale(tool.Ifc.get())
+    element = tool.Ifc.get_entity(obj)
+    representation = ifcopenshell.util.representation.get_representation(element, "Model", "Body", "MODEL_VIEW")
+    extrusion = tool.Model.get_extrusion(representation)
+    if extrusion.Position:
+        position = Matrix(ifcopenshell.util.placement.get_axis2placement(extrusion.Position).tolist())
+    else:
+        position = Matrix()
+    position_i = position.inverted()
+
+    previous_active_sketch = context.scene.sketcher.active_sketch
+    context.scene.sketcher.active_sketch = sketch
+    converter = get_bezier_converter_class()(context.scene, sketch)
+    # Current CAD Sketcher walks paths in EntityWalker.__init__; older builds exposed run().
+    if hasattr(converter, "run"):
+        converter.run()
+    if not converter.paths:
+        context.scene.sketcher.active_sketch = previous_active_sketch
+        raise ValueError("Sketch profile has no closed paths")
+
+    profile = tool.Ifc.get().createIfcArbitraryClosedProfileDef("AREA")
+    for path in converter.paths:
+        points = []
+        for point in get_converter_path_points(sketch, path):
+            local_point = (position_i @ get_sketch_point_world_location(sketch, point)).to_2d() / unit_scale
+            points.append(tool.Ifc.get().createIfcCartesianPoint(local_point))
+        curve = tool.Ifc.get().createIfcPolyline(points)
+    profile.OuterCurve = curve
+
+    old_profile = extrusion.SweptArea
+    extrusion.SweptArea = profile
+    ifcopenshell.util.element.remove_deep2(tool.Ifc.get(), old_profile)
+
+    pset = ifcopenshell.util.element.get_psets(element).get("EPset_Parametric", None)
+    if pset:
+        pset = tool.Ifc.get().by_id(pset["id"])
+    else:
+        pset = ifcopenshell.api.pset.add_pset(tool.Ifc.get(), product=element, name="EPset_Parametric")
+    ifcopenshell.api.pset.edit_pset(
+        tool.Ifc.get(),
+        pset=pset,
+        properties={"Engine": "CADSketcher", "Entities": json.dumps(get_cad_sketcher_state(context, sketch))},
+    )
+
+    if not preserve_sketch:
+        bpy.ops.view3d.slvs_set_active_sketch(index=-1)
+        workplane = sketch.wp
+        p1 = workplane.p1
+        p1.origin = False
+        nm = workplane.nm
+        nm.origin = False
+        bpy.ops.view3d.slvs_delete_entity(index=sketch["slvs_index"])
+        bpy.ops.view3d.slvs_delete_entity(index=workplane["slvs_index"])
+        bpy.ops.view3d.slvs_delete_entity(index=p1["slvs_index"])
+        bpy.ops.view3d.slvs_delete_entity(index=nm["slvs_index"])
+    else:
+        context.scene.sketcher.active_sketch = previous_active_sketch or sketch
+
+    bonsai.core.geometry.switch_representation(
+        tool.Ifc,
+        tool.Geometry,
+        obj=obj,
+        representation=representation,
+    )
+    update_slab_footprint_from_profile(element, profile)
+    return profile
+
+
 class EnableEditingSketchExtrusionProfile(bpy.types.Operator, tool.Ifc.Operator):
     bl_idname = "bim.enable_editing_sketch_extrusion_profile"
     bl_label = "Enable Editing Sketch Extrusion Profile"
@@ -370,7 +563,7 @@ class EnableEditingSketchExtrusionProfile(bpy.types.Operator, tool.Ifc.Operator)
 
         pset = ifcopenshell.util.element.get_psets(element).get("EPset_Parametric", None)
         if pset and pset["Engine"] == "CADSketcher" and pset["Entities"]:
-            context.scene["sketcher"].update(json.loads(pset["Entities"]))
+            restore_cad_sketcher_state(context, json.loads(pset["Entities"]))
             bpy.context.view_layer.update()
             bpy.ops.wm.tool_set_by_id(name="sketcher.slvs_select")
             bpy.ops.view3d.slvs_set_all_constraints_visibility(visibility="SHOW")
@@ -489,68 +682,87 @@ class EditSketchExtrusionProfile(bpy.types.Operator, tool.Ifc.Operator):
     bl_idname = "bim.edit_sketch_extrusion_profile"
     bl_label = "Edit Sketch Extrusion Profile"
     bl_options = {"REGISTER", "UNDO"}
+    sketch_name: bpy.props.StringProperty(name="Sketch Name", default="")
+    preserve_sketch: bpy.props.BoolProperty(
+        name="Preserve Sketch",
+        default=False,
+        description="Keep the CAD Sketcher sketch entities in the scene after applying the profile",
+    )
 
     def _execute(self, context):
         obj = context.active_object
-        element = tool.Ifc.get_entity(obj)
+        sketch_name = self.sketch_name or tool.Model.get_model_props().cad_sketch_profile_name
+        sketch = get_slvs_sketch_by_name(context, sketch_name) if sketch_name else None
+        sketch_from_name = sketch is not None
+        if not sketch:
+            sketch = context.scene.sketcher.active_sketch
+        if not sketch:
+            self.report({"ERROR"}, "Select a CAD Sketcher sketch or set CAD Sketch Profile")
+            return {"CANCELLED"}
 
-        representation = ifcopenshell.util.representation.get_representation(element, "Model", "Body", "MODEL_VIEW")
-        extrusion = tool.Model.get_extrusion(representation)
-        if extrusion.Position:
-            position = Matrix(ifcopenshell.util.placement.get_axis2placement(extrusion.Position).tolist())
-        else:
-            position = Matrix()
-        position_i = position.inverted()
+        try:
+            apply_sketch_extrusion_profile(
+                context,
+                obj,
+                sketch,
+                preserve_sketch=self.preserve_sketch or sketch_from_name,
+            )
+        except ImportError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+        return {"FINISHED"}
 
-        cad_sketcher = __import__("CAD_Sketcher-main")
-        sketch = context.scene.sketcher.active_sketch
-        converter = cad_sketcher.convertors.BezierConverter(context.scene, sketch)
-        converter.run()
 
-        profile = tool.Ifc.get().createIfcArbitraryClosedProfileDef("AREA")
-        for path in converter.paths:
-            points = []
-            lines = path[0]
-            last_index = len(lines) - 1
-            for i, line in enumerate(lines):
-                local_point = (position_i @ Vector(line.p1.co).to_3d()).to_2d()
-                points.append(tool.Ifc.get().createIfcCartesianPoint(local_point))
-            points.append(points[0])
-            curve = tool.Ifc.get().createIfcPolyline(points)
-        profile.OuterCurve = curve
+class AddSlabFromSketch(bpy.types.Operator, tool.Ifc.Operator):
+    bl_idname = "bim.add_slab_from_sketch"
+    bl_label = "Add Slab From Sketch"
+    bl_description = "Create a slab occurrence using the selected CAD Sketcher sketch as its footprint profile"
+    bl_options = {"REGISTER", "UNDO"}
 
-        old_profile = extrusion.SweptArea
-        extrusion.SweptArea = profile
-        ifcopenshell.util.element.remove_deep2(tool.Ifc.get(), old_profile)
+    @classmethod
+    def poll(cls, context):
+        if not tool.Ifc.get():
+            return False
+        props = tool.Model.get_model_props()
+        if not props.relating_type_id:
+            return False
+        relating_type = tool.Ifc.get().by_id(int(props.relating_type_id))
+        return tool.Model.get_usage_type(relating_type) == "LAYER3"
 
-        pset = ifcopenshell.util.element.get_psets(element).get("EPset_Parametric", None)
-        if pset:
-            pset = tool.Ifc.get().by_id(pset["id"])
-        else:
-            pset = ifcopenshell.api.pset.add_pset(tool.Ifc.get(), product=element, name="EPset_Parametric")
-        ifcopenshell.api.pset.edit_pset(
-            tool.Ifc.get(),
-            pset=pset,
-            properties={"Engine": "CADSketcher", "Entities": json.dumps(context.scene["sketcher"].to_dict())},
-        )
+    def _execute(self, context):
+        props = tool.Model.get_model_props()
+        sketch_name = props.cad_sketch_profile_name
+        sketch = get_slvs_sketch_by_name(context, sketch_name)
+        if not sketch:
+            self.report({"ERROR"}, "Select a valid CAD Sketcher sketch")
+            return {"CANCELLED"}
 
-        bpy.ops.view3d.slvs_set_active_sketch(index=-1)
-        workplane = sketch.wp
-        p1 = workplane.p1
-        p1.origin = False
-        nm = workplane.nm
-        nm.origin = False
-        bpy.ops.view3d.slvs_delete_entity(index=sketch["slvs_index"])
-        bpy.ops.view3d.slvs_delete_entity(index=workplane["slvs_index"])
-        bpy.ops.view3d.slvs_delete_entity(index=p1["slvs_index"])
-        bpy.ops.view3d.slvs_delete_entity(index=nm["slvs_index"])
+        relating_type = tool.Ifc.get().by_id(int(props.relating_type_id))
+        try:
+            import_cad_sketcher()
+        except ImportError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
 
-        bonsai.core.geometry.switch_representation(
-            tool.Ifc,
-            tool.Geometry,
-            obj=obj,
-            representation=representation,
-        )
+        obj = DumbSlabGenerator(relating_type).derive_from_sketch(sketch)
+        if not obj:
+            self.report({"ERROR"}, "Could not create slab from the selected type")
+            return {"CANCELLED"}
+
+        tool.Blender.select_and_activate_single_object(context, obj)
+        try:
+            apply_sketch_extrusion_profile(context, obj, sketch, preserve_sketch=True)
+        except ValueError as error:
+            self.report({"ERROR"}, str(error))
+            return {"CANCELLED"}
+
+        if container := tool.Root.get_default_container():
+            bonsai.core.spatial.assign_container(
+                tool.Ifc, tool.Collector, tool.Spatial, container=container, objs=[obj]
+            )
         return {"FINISHED"}
 
 
